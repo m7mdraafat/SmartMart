@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/SmartMart.Cli/SmartMart.Cli.csproj" />
+    <Project Path="src/SmartMart.Core/SmartMart.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/SmartMart.Core.Tests/SmartMart.Core.Tests.csproj" />
+  </Folder>
+</Solution>

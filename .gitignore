@@ -1,0 +1,21 @@
+# .NET build output
+bin/
+obj/
+*.user
+
+# IDE
+.vs/
+.idea/
+
+# Notebooks
+.ipynb_checkpoints/
+
+# Data — never commit raw data to git
+data/raw/
+data/interim/
+data/processed/
+
+# But keep the folders themselves (so structure is reproducible)
+!data/raw/.gitkeep
+!data/interim/.gitkeep
+!data/processed/.gitkeep
