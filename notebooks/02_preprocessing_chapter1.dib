@@ -1,0 +1,325 @@
+#!meta
+
+{"kernelInfo":{"defaultKernelName":"csharp","items":[{"name":"csharp"},{"name":"fsharp","languageName":"F#","aliases":["f#","fs"]},{"name":"html","languageName":"HTML"},{"name":"http","languageName":"HTTP"},{"name":"javascript","languageName":"JavaScript","aliases":["js"]},{"name":"mermaid","languageName":"Mermaid"},{"name":"pwsh","languageName":"PowerShell","aliases":["powershell"]},{"name":"value"}]}}
+
+#!markdown
+
+# Chapter 1 - Preprocessing Online Retail II
+
+Goal: turn the raw 1,067,371-row CSV into a **clean, typed, feature-enriched** dataset ready for association mining (Chapter 2). Persist the result to `data/processed/`.
+
+Step 1-8 happen here. Step 9 promotes the working logic into `SmartMart.Core`
+with unit tests - that part lives in the C# files, not this notebook.
+
+#!csharp
+
+#!csharp
+
+#r "nuget: Microsoft.Data.Analysis, 0.22.2"
+
+using Microsoft.Data.Analysis;
+using System.IO;
+using System.Linq;
+using System.Collections.Generic;
+
+Console.WriteLine("Loaded.");
+
+#!markdown
+
+## Step 1 - Reload with explicit schema
+
+Same pattern as nootebook 01. We *never* trust type inference
+
+#!csharp
+
+#!csharp
+
+var repoRoot = Path.GetFullPath(Path.Combine(Environment.CurrentDirectory, ".."));
+var csvPath  = Path.Combine(repoRoot, "data", "interim", "online_retail_II.csv");
+
+var schema = new[]
+{
+    typeof(string),  // Invoice
+    typeof(string),  // StockCode
+    typeof(string),  // Description
+    typeof(int),     // Quantity
+    typeof(string),  // InvoiceDate (parse later)
+    typeof(float),   // Price
+    typeof(string),  // CustomerID
+    typeof(string),  // Country
+};
+
+var df = DataFrame.LoadCsv(csvPath, header: true, dataTypes: schema);
+Console.WriteLine($"Loaded {df.Rows.Count:N0} rows.");
+
+#!markdown
+
+## Step 2 — Real missingness (empty strings, not just nulls)
+
+UCI docs say `CustomerID` is ~25% missing. Our `nulls: 0` printout from notebook 01
+lied because empty Excel cells became `""`, not nulls. Count both.
+
+#!csharp
+
+int n = (int)df.Rows.Count;
+Console.WriteLine($"{"Column",-15} {"Nulls",10} {"Empty",10} {"Pct",8}");
+Console.WriteLine(new string('-', 47));
+
+foreach (var col in df.Columns)
+{
+    long emptyCount = 0;
+    if (col is StringDataFrameColumn sc)
+    {
+        for (int i = 0; i < n; i++)
+        {
+            if (string.IsNullOrWhiteSpace(sc[i]))
+            {
+                emptyCount++;
+            }
+        }
+    }
+
+    var pct = 100.0 * (col.NullCount + emptyCount) / n;
+    Console.WriteLine($"{col.Name,-15} {col.NullCount,10:N0} {emptyCount,10:N0} {pct,7:F2}%");
+}
+
+#!markdown
+
+## Step 3 — Classify every row into a bucket
+
+No silent drops. Every row gets a label. We can audit dropped rows later.
+
+| Bucket | Rule |
+|---|---|
+| `operational` | Description is empty or in the operational set (`POSTAGE`, `Manual`, `?`, …) |
+| `cancellation` | Invoice starts with `C` |
+| `free_or_sample` | Price == 0 |
+| `damaged` | Quantity ≤ 0 and not a cancellation |
+| `valid` | Everything else — this is what we mine on |
+
+Order matters: we check operational first because a `POSTAGE` line with negative
+quantity is still operational, not a cancellation.
+
+#!csharp
+
+#!csharp
+
+// Known operational descriptions in Online Retail II.
+// Curated from common manual inspection; can be extented.
+var operationalDescriptions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+{
+    "Manual", "POSTAGE", "DOTCOM POSTAGE", "AMAZON FEE", "Adjust bad debt",
+    "SAMPLES", "CRUK Commission", "Bank Charges", "?", "??",
+    "check", "damages", "lost", "found", "thrown away", "wet/rusty"
+};
+
+var invoice = (StringDataFrameColumn)df["Invoice"];
+var desc    = (StringDataFrameColumn)df["Description"];
+var qty     = (PrimitiveDataFrameColumn<int>)df["Quantity"];
+var price   = (PrimitiveDataFrameColumn<float>)df["Price"];
+
+var bucket = new StringDataFrameColumn("Bucket", n);
+
+for (int i = 0; i < n; i++)
+{
+    var inv = invoice[i];
+    var d   = desc[i]?.Trim();
+    var q   = qty[i] ?? 0;
+    var p   = price[i] ?? 0f;
+
+    string b; 
+    if (string.IsNullOrWhiteSpace(d) || operationalDescriptions.Contains(d))
+        b = "operational";
+    else if (inv != null && inv.StartsWith("C", StringComparison.OrdinalIgnoreCase))
+        b = "cancellation";
+    else if (p <= 0f)
+        b = "free_or_sample";
+    else if (q <= 0)
+        b = "damaged";
+    else
+        b = "valid";
+    
+    bucket[i] = b;
+}
+
+df.Columns.Add(bucket);
+
+var counts = df.GroupBy("Bucket").Count("Invoice").OrderByDescending("Invoice");
+counts
+
+#!markdown
+
+## Step 4 — Filter to valid sales
+
+Build a Boolean mask, apply with `Filter`. The dropped rows still exist in `df`
+if we ever need them for audit — we just work with `dfSales` from here on.
+
+#!csharp
+
+#!csharp
+
+var validMask = new BooleanDataFrameColumn("validMask", n);
+for (int i = 0; i < n; i++) validMask[i] = (string)bucket[i] == "valid";
+
+var dfSales = df.Filter(validMask);
+Console.WriteLine($"Kept {dfSales.Rows.Count:N0} / {n:N0} rows");
+
+#!markdown
+
+## Step 5 — Canonical product identity
+
+`Description` is unreliable (typos: `RETROSPOT` vs `RETRO SPOT`). `StockCode`
+is machine-generated and stable. Build `StockCode → canonical Description` map
+by taking the **most frequent** description per stock code (the mode).
+
+#!csharp
+
+#!csharp
+int ns = (int)dfSales.Rows.Count;
+var stockS = (StringDataFrameColumn)dfSales["StockCode"];
+var descS  = (StringDataFrameColumn)dfSales["Description"];
+
+// stockCode -> (description -> count)
+var freq = new Dictionary<string, Dictionary<string, int>>(StringComparer.OrdinalIgnoreCase);
+for (int i = 0; i < ns; i++)
+{
+    var sc = stockS[i];
+    var d  = descS[i];
+
+    if (string.IsNullOrWhiteSpace(sc) || string.IsNullOrWhiteSpace(d)) continue;
+
+    if (!freq.TryGetValue(sc, out var inner))
+    {
+        inner = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        freq[sc] = inner;
+    }
+    inner[d] = inner.GetValueOrDefault(d, 0) + 1;
+}
+
+var canonical = freq.ToDictionary(
+    kv => kv.Key,
+    kv => kv.Value.OrderByDescending(p => p.Value).First().Key,
+    StringComparer.OrdinalIgnoreCase);
+
+Console.WriteLine($"{canonical.Count:N0} unique StockCodes after cleaning.");
+
+// Spot-check: find StockCodes that had multiple descriptions (where canonicalization mattered)
+var multi = freq.Where(kv => kv.Value.Count > 1)
+                .OrderByDescending(kv => kv.Value.Values.Sum())
+                .Take(5);
+
+Console.WriteLine("\nTop StockCodes with multiple descriptions:");
+foreach (var (sc, descMap) in multi)
+{
+    Console.WriteLine($"  {sc}  →  canonical: \"{canonical[sc]}\"");
+    foreach (var (d, c) in descMap.OrderByDescending(p => p.Value).Take(3))
+        Console.WriteLine($"        \"{d}\" × {c:N0}");
+}
+
+#!markdown
+
+## Step 6 — Derive features
+
+- `LineRevenue` = `Quantity * Price` — what we actually care about commercially
+- `InvoiceDateTime` parsed once, reused
+- `Hour` (0-23), `DayOfWeek` (0=Sun … 6=Sat) — needed in Chapter 2 for time-pattern mining
+
+#!csharp
+
+#!csharp
+
+var qtyS   = (PrimitiveDataFrameColumn<int>)dfSales["Quantity"];
+var priceS = (PrimitiveDataFrameColumn<float>)dfSales["Price"];
+var dateS  = (StringDataFrameColumn)dfSales["InvoiceDate"];
+
+var lineRev = new SingleDataFrameColumn("LineRevenue", ns);
+var hour    = new ByteDataFrameColumn("Hour", ns);
+var dow     = new ByteDataFrameColumn("DayOfWeek", ns);
+
+for (int i = 0; i < ns; i++)
+{
+    lineRev[i] = (qtyS[i] ?? 0) * (priceS[i] ?? 0f);
+    if (DateTime.TryParse(dateS[i], out var dt))
+    {
+        hour[i] = (byte)dt.Hour;
+        dow[i]  = (byte)dt.DayOfWeek;   // 0 = Sunday in .NET
+    }
+}
+
+
+dfSales.Columns.Add(lineRev);
+dfSales.Columns.Add(hour);
+dfSales.Columns.Add(dow);
+
+// Sanity check
+var totalRev = 0.0;
+for (int i = 0; i < ns; i++) totalRev += lineRev[i] ?? 0;
+Console.WriteLine($"Total revenue (clean sales): £{totalRev:N2}");
+Console.WriteLine($"Schema now: {dfSales.Columns.Count} columns");
+foreach (var c in dfSales.Columns) Console.WriteLine($"  {c.Name,-18} {c.DataType.Name}");
+
+#!csharp
+
+dfSales.Head(5)
+
+#!markdown
+
+## Step 7 — Outlier sniff
+
+Just look. Don't fix yet. We'll formalize a winsorization policy in Chapter 2
+once we see how the mining algorithms behave on raw vs clipped values.
+
+#!csharp
+
+#!csharp
+
+// Top 10 line items by revenue
+dfSales.OrderByDescending("LineRevenue").Head(10)
+
+#!csharp
+
+#!csharp
+
+// Top 10 raw Quantity
+dfSales.OrderByDescending("Quantity").Head(10)
+
+#!markdown
+
+# Step 8 - Persist clean dataset
+
+Save to `data/processed/sales_clean.csv`. This file is the contract between
+preprocessing and every downstream notebook. Whenever the input changes, only
+this one notebook reruns; downstream stays stable.
+
+(We could use Parquet for 3× smaller file + faster reload. Skipping for now —
+deliberate decision, not oversight. We'll upgrade in Chapter 2 when reload
+time actually starts to matter.)
+
+#!csharp
+
+#!csharp
+
+var outPath = Path.Combine(repoRoot, "data", "processed", "sales_clean.csv");
+DataFrame.SaveCsv(dfSales, outPath);
+
+var sizeMb = new FileInfo(outPath).Length / 1024.0 / 1024.0;
+Console.WriteLine($"Wrote {dfSales.Rows.Count:N0} rows × {dfSales.Columns.Count} cols to:");
+Console.WriteLine($"  {outPath}");
+Console.WriteLine($"  Size: {sizeMb:F1} MB");
+
+#!markdown
+
+## Step 9 — Promote to library (next session)
+
+The four blocks above (load schema, classifier, canonicalizer, feature builder)
+are now battle-tested. Next we'll move them into `SmartMart.Core` with xUnit tests:
+
+- `SmartMart.Core/Models/SaleRow.cs`
+- `SmartMart.Core/Ingestion/SalesCsvLoader.cs`         ← Step 1 code
+- `SmartMart.Core/Preprocessing/RowClassifier.cs`      ← Step 3 code
+- `SmartMart.Core/Preprocessing/ProductCanonicalizer.cs` ← Step 5 code
+- `SmartMart.Core/Preprocessing/FeatureBuilder.cs`     ← Step 6 code
+- `SmartMart.Core.Tests/RowClassifierTests.cs`         ← rule-per-test
+
+After that, **this entire notebook collapses to ~5 cells**, each one line, calling
+into the library. That's the whole notebook ↔ library loop.
