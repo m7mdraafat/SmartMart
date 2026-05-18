@@ -1,0 +1,198 @@
+#!meta
+
+{"kernelInfo":{"defaultKernelName":"csharp","items":[{"name":"csharp"},{"name":"fsharp","languageName":"F#","aliases":["f#","fs"]},{"name":"html","languageName":"HTML"},{"name":"http","languageName":"HTTP"},{"name":"javascript","languageName":"JavaScript","aliases":["js"]},{"name":"mermaid","languageName":"Mermaid"},{"name":"pwsh","languageName":"PowerShell","aliases":["powershell"]},{"name":"value"}]}}
+
+#!markdown
+
+# Chapter 1 — EDA on Online Retail II
+
+**Goal:** Load the raw dataset, understand its shape, and answer three concrete questions.
+
+This notebook is the **research surface**. Anything we discover here that's worth keeping will later move into `SmartMart.Core` as a tested function. That's the notebook ↔ library loop.
+
+---
+
+## Workflow
+
+1. Install NuGet packages (one-time per kernel session)
+2. Convert `.xlsx` → `.csv` (one-time on disk, lives in `data/interim/`)
+3. Load CSV into a `DataFrame`
+4. Inspect schema, sample rows, basic stats
+5. Answer the 3 exercise questions at the bottom
+
+> **note — why .xlsx → .csv first?**
+> Excel is a *transport* format (humans email it around). It is **not** an analysis format. Parsing 1M rows of `.xlsx` is ~30–60 seconds *every time*. CSV is plain text — 2–5 seconds and trivially streamable. Real pipelines normalize raw inputs to a fast columnar/text format **once**, then never touch the original again. We'll do the same.
+
+#!csharp
+
+#!csharp
+
+// NuGet packages — Polyglot Notebook directive
+// #r "nuget: <package>, <version>"  works just like a .csproj <PackageReference>.
+
+#r "nuget: ClosedXML, 0.104.2"
+#r "nuget: Microsoft.Data.Analysis, 0.22.2"
+
+using ClosedXML.Excel;
+using Microsoft.Data.Analysis;
+using System.IO;
+using System.Linq;
+
+Console.WriteLine("Packages loaded.");
+
+#!markdown
+
+## Step 1 — One-time Excel → CSV conversion
+
+We iterate both sheets (`Year 2009-2010` and `Year 2010-2011`) and write a single concatenated CSV with a header row. After this runs once, we never touch the `.xlsx` again — `data/interim/online_retail_II.csv` becomes our working copy.
+
+**Re-running this cell is safe** — it overwrites the CSV.
+
+#!csharp
+
+#!csharp
+
+// Convert xlsx -> csv (one-time, ~30-60s)
+
+// Paths are relative to the notebook's working directory.
+// When you "Run All" in VS Code, cwd = notebook folder, so we go up one level.
+var repoRoot = Path.GetFullPath(Path.Combine(Environment.CurrentDirectory, ".."));
+var xlsxPath = Path.Combine(repoRoot, "data", "raw", "online_retail_II.xlsx");
+var csvPath  = Path.Combine(repoRoot, "data", "interim", "online_retail_II.csv");
+
+Console.WriteLine($"Source : {xlsxPath}");
+Console.WriteLine($"Target : {csvPath}");
+Console.WriteLine($"Exists?: {File.Exists(xlsxPath)}");
+
+var sw = System.Diagnostics.Stopwatch.StartNew();
+using (var workbook = new XLWorkbook(xlsxPath))
+using (var writer   = new StreamWriter(csvPath))
+{
+    writer.WriteLine("Invoice,StockCode,Description,Quantity,InvoiceDate,Price,CustomerID,Country");
+
+    long rowsWritten = 0;
+    foreach (var sheet in workbook.Worksheets)
+    {
+        var rows = sheet.RowsUsed().Skip(1); // skip header in source
+        foreach (var row in rows)
+        {
+            string Q(string s) => $"\"{s?.Replace("\"", "\"\"")}\"";
+
+            writer.Write(Q(row.Cell(1).GetString())); writer.Write(',');
+            writer.Write(Q(row.Cell(2).GetString())); writer.Write(',');
+            writer.Write(Q(row.Cell(3).GetString())); writer.Write(',');
+            writer.Write(row.Cell(4).GetString());    writer.Write(',');
+            writer.Write(row.Cell(5).GetDateTime().ToString("yyyy-MM-dd HH:mm:ss")); writer.Write(',');
+            writer.Write(row.Cell(6).GetString());    writer.Write(',');
+            writer.Write(row.Cell(7).GetString());    writer.Write(',');
+            writer.WriteLine(Q(row.Cell(8).GetString()));
+            rowsWritten++;
+        }
+        Console.WriteLine($"  Sheet '{sheet.Name}': processed (running total: {rowsWritten:N0})");
+    }
+}
+sw.Stop();
+Console.WriteLine($"Done in {sw.Elapsed.TotalSeconds:F1}s. File size: {new FileInfo(csvPath).Length / 1024 / 1024:N0} MB");
+
+#!markdown
+
+## Step 2 — Load CSV into a DataFrame
+
+`Microsoft.Data.Analysis.DataFrame` is the .NET equivalent of pandas. Columnar storage, typed columns, supports filtering / grouping / joins.
+
+> **note — typed columns matter.** In pandas everything is loose `object` until you tell it otherwise. `DataFrame` infers types up front, so `Quantity` is `int`, `Price` is `float`, `InvoiceDate` is `DateTime`. This catches data-quality issues earlier (a string in a numeric column throws *immediately*, not silently). That's a feature, not a limitation.
+
+#!csharp
+
+#!csharp
+
+// Explicit schema — Invoice has a 'C' prefix for cancellations, so it's a String, not a number.
+// CustomerID is nullable in the source, treat as String too (we parse it later when needed).
+// LoadCsv auto-inference guessed Invoice = Single from the first 10 rows and crashed on row N.
+// Lesson: never trust type-inference for production loads.
+var schema = new[]
+{
+    typeof(string),   // Invoice  (e.g. "489434" or "C489449")
+    typeof(string),   // StockCode
+    typeof(string),   // Description
+    typeof(int),      // Quantity (negative for returns)
+    typeof(string),   // InvoiceDate (we'll parse separately)
+    typeof(float),    // Price
+    typeof(string),   // CustomerID (nullable in source)
+    typeof(string),   // Country
+};
+
+var df = DataFrame.LoadCsv(csvPath, header: true, dataTypes: schema);
+Console.WriteLine($"Loaded {df.Rows.Count:N0} rows, {df.Columns.Count} columns.");
+
+#!csharp
+
+#!csharp
+
+// Schema: column name + inferred type + null count
+foreach (var col in df.Columns)
+    Console.WriteLine($"{col.Name,-15} {col.DataType.Name,-10} (nulls: {col.NullCount})");
+
+#!csharp
+
+#!csharp
+
+// First 5 rows (rich-rendered as a table by the notebook)
+df.Head(5);
+
+#!csharp
+
+#!csharp
+
+// Numeric column summary
+df.Description();
+
+#!markdown
+
+## Step 3 — Your exercise
+
+Write code in the cells below to answer:
+
+1. **How many rows are in the full dataset?** (We already printed this, but cite the number.)
+2. **What is the date range** of `InvoiceDate`? (min and max)
+3. **What are the top 10 products by total quantity sold?** Group by `Description`, sum `Quantity`, sort descending, take 10.
+
+#!csharp
+
+#!csharp
+
+// Q1 — Row count
+// Rows.Count returns a long for a DataFrame; format with thousands separator.
+
+Console.WriteLine($"Total rows: {df.Rows.Count:N0}");Console.WriteLine($"Total columns: {df.Columns.Count}");
+
+#!csharp
+
+#!csharp
+
+// Q2 — Date range of InvoiceDate.
+// LoadCsv loaded InvoiceDate as String (we set it explicitly in the schema), so we parse here.
+var invoiceCol = (StringDataFrameColumn)df["InvoiceDate"];
+
+var dates = new List<DateTime>((int)df.Rows.Count);
+foreach (var v in invoiceCol)
+{
+    if (v is not null && DateTime.TryParse(v, out var dt))
+        dates.Add(dt);
+}
+
+Console.WriteLine($"Parsed {dates.Count:N0} valid dates of {df.Rows.Count:N0} rows");
+Console.WriteLine($"Min date: {dates.Min():yyyy-MM-dd HH:mm}");
+Console.WriteLine($"Max date: {dates.Max():yyyy-MM-dd HH:mm}");
+Console.WriteLine($"Span:     {(dates.Max() - dates.Min()).TotalDays:F0} days");
+
+#!csharp
+
+#!csharp
+
+// Q3 — Top 10 products by total quantity sold.
+// GroupBy → Sum reduces to one row per Description with summed Quantity.
+// OrderByDescending sorts; Head(10) takes the first 10.
+var byProduct  = df.GroupBy("Description").Sum("Quantity");
+var topSorted  = byProduct.OrderByDescending("Quantity");
+topSorted.Head(10)
